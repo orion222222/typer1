@@ -8,6 +8,7 @@ import http.client
 import http.server
 import os
 import socketserver
+import sys
 import urllib.parse
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -48,6 +49,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         self.route("DELETE")
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.cors_headers()
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def cors_headers(self):
+        # The build can be framed from another page, where its origin is opaque.
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS")
+        self.send_header(
+            "Access-Control-Allow-Headers",
+            self.headers.get("Access-Control-Request-Headers")
+            or "Authorization,Content-Type,Accept,Range,X-Requested-With",
+        )
+        self.send_header("Access-Control-Expose-Headers", "Content-Length,Content-Range,Accept-Ranges")
+        self.send_header("Access-Control-Max-Age", "600")
 
     def route(self, method):
         if self.path.startswith(PROXY_PREFIXES):
@@ -98,10 +117,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
 
         self.send_response(upstream.status, upstream.reason)
+        self.cors_headers()
         content_length = None
         for key, value in upstream.getheaders():
             lower = key.lower()
-            if lower in HOP_BY_HOP:
+            if lower in HOP_BY_HOP or lower.startswith("access-control-"):
                 continue
             if lower == "content-length":
                 content_length = value
@@ -128,7 +148,14 @@ class Server(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
+    def handle_error(self, request, client_address):
+        # Players drop connections mid-segment all the time; that is not a fault.
+        if isinstance(sys.exc_info()[1], (ConnectionResetError, BrokenPipeError)):
+            return
+        super().handle_error(request, client_address)
+
 
 if __name__ == "__main__":
-    with Server(("0.0.0.0", 12000), Handler) as server:
+    port = int(os.environ.get("PORT", "12000"))
+    with Server(("0.0.0.0", port), Handler) as server:
         server.serve_forever()
