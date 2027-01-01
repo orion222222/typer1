@@ -1,0 +1,52 @@
+name: Update from TypeType
+
+on:
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: update
+
+jobs:
+  # Builds upstream's code, so it gets no write access.
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: check
+        run: echo "tag=$(./scripts/check-update.sh)" >> "$GITHUB_OUTPUT"
+      - if: steps.check.outputs.tag != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: upstream
+          path: upstream.json
+      - if: steps.check.outputs.tag != ''
+        run: docker build -t fluxtube . && ./scripts/smoke.sh fluxtube
+
+  # The commit is what makes the host rebuild. A build that failed above never gets here.
+  publish:
+    needs: build
+    if: needs.build.outputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: upstream
+      - env:
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Update to TypeType $TAG" upstream.json
+          git push
