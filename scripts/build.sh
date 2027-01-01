@@ -1,22 +1,13 @@
 #!/bin/sh
-# Builds FluxTube from the TypeType commit named in upstream.json.
-#   scripts/build.sh <work dir> <output dir>
+# Builds FluxTube from a checkout made by scripts/fetch.sh.
+#   scripts/build.sh <checkout> <output dir>
 set -eu
 here="$(cd "$(dirname "$0")/.." && pwd)"
 work="$1"
 out="$2"
 field() { sed -n "s/^ *\"$1\": *\"\([^\"]*\)\".*/\1/p" "$here/upstream.json"; }
-repo="$(field repo)"
 tag="$(field tag)"
 commit="$(field commit)"
-
-download() {
-  bun -e 'const r = await fetch(process.argv[1]); if (!r.ok) throw new Error(`${r.status} ${r.url}`); await Bun.write(process.argv[2], r);' "$1" "$2"
-}
-
-mkdir -p "$work"
-download "$repo/archive/$commit.tar.gz" "$work.tar.gz"
-tar -xzf "$work.tar.gz" -C "$work" --strip-components=1
 
 bun "$here/scripts/rebrand.mjs" "$work"
 (cd "$work" && bun install --frozen-lockfile && bun run build)
@@ -30,7 +21,7 @@ cp "$work/LICENSE" "$out/TYPETYPE_LICENSE.txt"
 url="$(sed -n 's/^ARG XMAS_URL=//p' "$work/Dockerfile")"
 sum="$(sed -n 's/^ARG XMAS_SHA256=//p' "$work/Dockerfile")"
 if [ -n "$url" ] && [ -n "$sum" ]; then
-  download "$url" "$work/xmas.tar.gz"
+  bun -e 'const r = await fetch(process.argv[1]); if (!r.ok) throw new Error(`${r.status} ${r.url}`); await Bun.write(process.argv[2], r);' "$url" "$work/xmas.tar.gz"
   echo "$sum  $work/xmas.tar.gz" | sha256sum -c -
   mkdir -p "$out/xmas/play"
   tar -xzf "$work/xmas.tar.gz" -C "$out/xmas/play"

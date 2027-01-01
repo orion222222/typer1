@@ -1,8 +1,15 @@
+FROM alpine/git:latest AS source
+WORKDIR /fluxtube
+COPY upstream.json ./
+COPY scripts/fetch.sh ./scripts/
+RUN ./scripts/fetch.sh /src
+
 FROM oven/bun:1-alpine AS build
 WORKDIR /fluxtube
 COPY upstream.json ./
 COPY brand ./brand
 COPY scripts ./scripts
+COPY --from=source /src /src
 RUN ./scripts/build.sh /src /dist
 
 FROM python:3.13-alpine
