@@ -1,4 +1,4 @@
-"""Serve the single-file TypeType build and proxy its API calls to a live TypeType instance.
+"""Serve the FluxTube build and proxy its API calls to a live TypeType instance.
 
 The browser only ever talks to this server, so the page is same-origin and the upstream
 instance never sees a cross-origin request.
@@ -6,13 +6,22 @@ instance never sees a cross-origin request.
 
 import http.client
 import http.server
+import mimetypes
 import os
 import socketserver
 import sys
 import urllib.parse
 
-ROOT = os.path.dirname(os.path.abspath(__file__))
-UPSTREAM = "watch.typetype.video"
+ROOT = os.path.realpath(
+    os.environ.get("FLUXTUBE_DIST") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "dist")
+)
+# The TypeType web address that answers searches and streams. Point it at your own to stop using theirs.
+API = urllib.parse.urlsplit(os.environ.get("FLUXTUBE_API") or "https://watch.typetype.video")
+# The build's own version, which the instance behind the API cannot know.
+LOCAL_VERSION = {"/api/version", "/api/version/web"}
+mimetypes.add_type("application/manifest+json", ".webmanifest")
+mimetypes.add_type("application/wasm", ".wasm")
+mimetypes.add_type("text/javascript", ".js")
 PROXY_PREFIXES = ("/api/", "/proxy/", "/streams/", "/live/", "/sabr")
 HOP_BY_HOP = {
     "connection",
@@ -79,24 +88,62 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Access-Control-Max-Age", "600")
 
     def route(self, method):
-        if self.path.startswith(PROXY_PREFIXES):
+        path = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
+        if path in LOCAL_VERSION:
+            self.static(method, "/version-web.json")
+        elif self.path.startswith(PROXY_PREFIXES):
             self.proxy(method)
-            return
-        if method == "HEAD":
-            self.send_response(200)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            return
-        html_path = os.path.join(ROOT, "typetype.html")
-        size = os.path.getsize(html_path)
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(size))
-        self.send_header("Cache-Control", "no-store")
+        elif method in ("GET", "HEAD"):
+            self.static(method, path)
+        else:
+            self.empty(405)
+
+    def empty(self, code):
+        self.send_response(code)
+        self.send_header("Content-Length", "0")
         self.end_headers()
-        with open(html_path, "rb") as handle:
-            while chunk := handle.read(1 << 16):
-                self.wfile.write(chunk)
+        # Whatever body came with the request was not read.
+        self.close_connection = True
+
+    def static(self, method, path):
+        target = os.path.realpath(os.path.join(ROOT, path.lstrip("/"))) if "\0" not in path else ""
+        if not target.startswith(ROOT + os.sep) or not os.path.isfile(target):
+            # A missing built file is an error; any other path is a page of the app.
+            if path.startswith(("/assets/", "/xmas/")):
+                self.empty(404)
+                return
+            target = os.path.join(ROOT, "index.html")
+        kind = mimetypes.guess_type(target)[0] or "application/octet-stream"
+        if kind.startswith("text/"):
+            kind += "; charset=utf-8"
+        # Names under /assets/ carry a hash of their content; everything else can change with an update.
+        cache = "public, max-age=31536000, immutable" if path.startswith("/assets/") else "no-cache"
+        gzipped = os.path.isfile(target + ".gz")
+        accepts = "gzip" in self.headers.get("Accept-Encoding", "")
+        source = target + ".gz" if gzipped and accepts else target
+        with open(source, "rb") as handle:
+            stat = os.fstat(handle.fileno())
+            size = stat.st_size
+            etag = '"%x-%x"' % (stat.st_mtime_ns, size)
+            if self.headers.get("If-None-Match") == etag:
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(size))
+            self.send_header("Cache-Control", cache)
+            self.send_header("ETag", etag)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            if gzipped:
+                self.send_header("Vary", "Accept-Encoding")
+            if source != target:
+                self.send_header("Content-Encoding", "gzip")
+            self.end_headers()
+            if method == "GET":
+                while chunk := handle.read(1 << 16):
+                    self.wfile.write(chunk)
 
     def proxy(self, method):
         parsed = urllib.parse.urlsplit(self.path)
@@ -107,7 +154,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if lower in HOP_BY_HOP or lower in {"host", "origin", "referer", "accept-encoding"}:
                 continue
             headers[key] = value
-        headers["Host"] = UPSTREAM
+        headers["Host"] = API.netloc
         headers["Accept-Encoding"] = "identity"
 
         body = None
@@ -115,7 +162,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if length:
             body = self.rfile.read(int(length))
 
-        conn = http.client.HTTPSConnection(UPSTREAM, timeout=300)
+        secure = API.scheme == "https"
+        conn = (http.client.HTTPSConnection if secure else http.client.HTTPConnection)(API.netloc, timeout=300)
         try:
             conn.request(method, target, body=body, headers=headers)
             upstream = conn.getresponse()
